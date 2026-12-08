@@ -65,8 +65,8 @@ fit_arth_mod=function(data, model,
     seed= 123,
     chains= 4,
     parallel_chains= 4,
-    iter_sampling= 2000,
-    iter_warmup= 500,
+    iter_sampling= 200,
+    iter_warmup= 50,
     output_dir= species_csv_dir,
     save_warmup= FALSE) #to reduce size, not save warmup
 
@@ -106,8 +106,8 @@ fit_arth_model <- function(
     seed = 123,
     chains = 4,
     parallel_chains = 4,
-    iter_sampling = 2000,
-    iter_warmup = 500,
+    iter_sampling = 200,
+    iter_warmup = 50,
     output_dir = species_csv_dir,
     save_warmup = TRUE)
 

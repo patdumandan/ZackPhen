@@ -1,3 +1,5 @@
+
+#use this script for sliding-window analysis (main one for the MS)
 library(cmdstanr)
 set_cmdstan_path("/users/dumandan/cmdstan")
 cmdstan_version()
@@ -10,16 +12,18 @@ library(bayesplot)
 library(posterior)
 library(ggridges)
 
-source("~/plant_functions.R")
+source("~/plant_functions.R") #important for running arthropod analysis too
 source("~/arthropod_functions.R")
+#use Year for arth, year for plant
+#use HoyeTaxon for arth, species for plant
 
 plant_mod=cmdstan_model("~/plant_phen6b.stan")
 arth_mod=cmdstan_model("~/arth_phen2.stan")
 
-setwd("/scratch/project_2017453")
+#setwd("/scratch/project_2017453")
 
 #data####
-dat_path="/projappl/project_2017453"
+#dat_path="/projappl/project_2017453"
 dat_name=paste(dat_path, '/plant_datA','.csv', sep = '')
 arth_name=paste(dat_path, '/arth_datA','.csv', sep = '')
 
