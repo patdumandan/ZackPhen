@@ -23,12 +23,13 @@ make_sliding_windows=function(dat, species_name) {
   return(slide_data)
 }
 make_arth_data <- function(df, global_df) {
-  years <- unique(df$Year)
+  #years in chronological order; year_id and year_vec must use the SAME order
+  years <- sort(unique(df$Year))
   list(N= nrow(df),
        y=df$TotalCatch1,
        obs_days=df$TrapDays,
-       Nyr = length(unique(df$Year)),
-       year_id= as.integer(factor(df$Year)),
+       Nyr = length(years),
+       year_id= match(df$Year, years),
        DOYs= df$DOYs,
        year= df$Year,
        year_vec = (years-mean(years))/sd(years),
@@ -40,7 +41,8 @@ make_arth_data <- function(df, global_df) {
 
 #use for sliding window model fitting
 fit_arth_mod=function(data, model,
-                      out_dir = "arth_models") {
+                      out_dir = "arth_models",
+                      keep_vars = c("beta_mu", "mu", "width", "alpha_year", "u_plot", "u_plot_mu")) {
 
   species_name=unique(data$HoyeTaxon)
   sp_df= data%>%filter(HoyeTaxon == species_name)
@@ -52,36 +54,47 @@ fit_arth_mod=function(data, model,
 
   arth_data= make_arth_data(sp_df, data)
 
-  #create dir that contains both csv and model files
-  fit_dir= file.path(out_dir, paste0("phenology_", window_id))
+  dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 
-  species_csv_dir= file.path(fit_dir, "cmdstan_csv")
-
-  #make sure output dir exists
-  dir.create(species_csv_dir, recursive = TRUE)
+  #sampler CSVs are only needed until the draws are in memory
+  tmp_csv_dir= file.path(tempdir(), paste0("phenology_", window_id))
+  dir.create(tmp_csv_dir, recursive = TRUE, showWarnings = FALSE)
+  on.exit(unlink(tmp_csv_dir, recursive = TRUE), add = TRUE)
 
   fit= model$sample(
     data= arth_data,
     seed= 123,
     chains= 4,
     parallel_chains= 4,
-    iter_sampling= 200,
-    iter_warmup= 50,
-    output_dir= species_csv_dir,
-    save_warmup= FALSE) #to reduce size, not save warmup
+    iter_sampling= 2000,
+    iter_warmup= 500,
+    output_dir= tmp_csv_dir,
+    save_warmup= FALSE)
 
-  fit_draws=fit$draws(format= "draws_df") #save only draws to reduce size
+  #only the parameters later steps use (eta and y_pred are N long and unused)
+  fit_draws=fit$draws(variables= keep_vars, format= "draws_df")
+
+  #small convergence record for beta_mu, read before the CSVs are deleted
+  beta_sum=fit$summary(variables= "beta_mu")
+  sampler_diag=fit$diagnostic_summary(quiet= TRUE)
 
   saveRDS(list(fit_draws= fit_draws,
                meta= list(
-                 species_name= species_name,
+                 species= species_name,      #read by extract_beta_mu_win()
+                 species_name= species_name, #kept for older scripts
                  start_yr= start_yr,
                  end_yr= end_yr,
                  tsl= win_length,
-                 window_id = window_id)),
+                 window_id = window_id,
+                 beta_mu_rhat= beta_sum$rhat,
+                 beta_mu_ess_bulk= beta_sum$ess_bulk,
+                 beta_mu_ess_tail= beta_sum$ess_tail,
+                 n_divergent= sum(sampler_diag$num_divergent),
+                 n_max_treedepth= sum(sampler_diag$num_max_treedepth))),
           file = file.path(out_dir, paste0("phenology_", window_id, ".rds")))
 }
 
+#use for initial; long-term trend
 fit_arth_model <- function(
     species_name,
     data,
