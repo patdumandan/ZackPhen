@@ -81,22 +81,45 @@ sil_dat_raw=sil_dat%>%
 #all plants####
 plant_dat_raw=vctrs::vec_rbind(sil_dat_raw, sax_dat_raw, sal_dat_raw, pap_dat_raw, dry_dat_raw, cas_dat_raw)
 
-#(C): Replace -9999 or -999 with NA:
-plant_dat_raw[plant_dat_raw==-9999] <- 0
-plant_dat_raw[plant_dat_raw==-999] <- 0
+#(C): Missing-value and validity rules (mirrors arthropod_data_cleaning_v2.R)
+# 1. -9999, -999 and blanks are missing (NA) and are never turned into 0.
+# 2. A section-date (one raw row) is valid only if every stage of that species
+#    was observed and is >= 0. Salix needs Buds, Male_flowers, Female_flowers and
+#    Seed_hairs, so Salix rows with no male count are dropped.
+# 3. Plot-date totals are summed over valid sections only. A plot-date with no
+#    valid section is dropped before the dip test and the models.
+# 4. A 0 is kept only when it was actually counted (a real zero).
+stage_cols=c("Buds", "Flowers", "Senescent", "Male_flowers", "Female_flowers", "Seed_hairs")
+
+plant_dat_raw=plant_dat_raw%>%
+  mutate(across(all_of(stage_cols), ~ ifelse(.x %in% c(-9999, -999), NA, .x)))
 
 plant_dat_clean=plant_dat_raw%>%
-  mutate(tot_flower=rowSums(across(c(Male_flowers, Female_flowers, Flowers)), na.rm=T),
-         tot_bud=Buds,
-         tot_senescent=rowSums(across(c(Senescent, Seed_hairs)), na.rm=T))%>%
-  select(Plot, Section, year, Date, month, dia, species, DOY, tot_flower, tot_bud, tot_senescent)%>%
-  filter(!year<1996, month%in%c(6:8)) #June to August only
+  filter(!year<1996, month%in%c(6:8))%>% #June to August only
+  mutate(
+    valid_section = if_else(
+      species=="Salix",
+      !is.na(Buds) & !is.na(Male_flowers) & !is.na(Female_flowers) & !is.na(Seed_hairs) &
+        Buds>=0 & Male_flowers>=0 & Female_flowers>=0 & Seed_hairs>=0,
+      !is.na(Buds) & !is.na(Flowers) & !is.na(Senescent) &
+        Buds>=0 & Flowers>=0 & Senescent>=0),
+    tot_flower = if_else(species=="Salix", Male_flowers + Female_flowers, Flowers),
+    tot_bud = Buds,
+    tot_senescent = if_else(species=="Salix", Seed_hairs, Senescent))%>%
+  filter(valid_section)%>% #invalid section-dates are removed, not set to 0
+  select(Plot, Section, year, Date, month, dia, species, DOY, tot_flower, tot_bud, tot_senescent)
 
 #data reshaping####
 plant_dat=plant_dat_clean%>%
   group_by(Plot,species, year, DOY, Date)%>%summarise(tot_buds=sum(tot_bud),
                                                 tot_flowers=sum(tot_flower),
-                                                tot_sen=sum(tot_senescent))
+                                                tot_sen=sum(tot_senescent),
+                                                n_sections=n(), .groups="drop")
+
+#5. checks: no NA, negative or fractional counts left
+stopifnot(!anyNA(plant_dat[, c("tot_buds", "tot_flowers", "tot_sen")]),
+          all(plant_dat$tot_buds>=0), all(plant_dat$tot_flowers>=0), all(plant_dat$tot_sen>=0),
+          all(plant_dat$tot_buds%%1==0), all(plant_dat$tot_flowers%%1==0), all(plant_dat$tot_sen%%1==0))
 
 #to be used later to remove years where not enough plots have estimated curves
 plot_ct=plant_dat%>%group_by(species) %>%

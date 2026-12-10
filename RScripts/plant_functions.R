@@ -1,9 +1,12 @@
 make_sliding_windows=function(dat, species_name) {
 
-  dat=dat%>%filter(species== species_name)
+  sp_col= if ("HoyeTaxon" %in% names(dat)) "HoyeTaxon" else "species"
+  yr_col= if ("Year" %in% names(dat)) "Year" else "year"
+
+  dat=dat[dat[[sp_col]] == species_name, ]
 
   step_size=1
-  year_var=dat$year
+  year_var=dat[[yr_col]]
   nyrs=length(unique(year_var))
   years_all=sort(unique(year_var))
 
@@ -18,18 +21,21 @@ make_sliding_windows=function(dat, species_name) {
       yrs <- years_all[start:(start + nyr - 1)]
 
       slide_data [[length(slide_data) + 1]] <-
-        dat%>%filter(year %in% yrs)
+        dat[dat[[yr_col]] %in% yrs, ]
     }}
   return(slide_data)
 }
 
 make_plant_data <- function(df, global_df) {
-  years <- unique(df$year)
+  stopifnot(!anyNA(df$tot_F), !anyNA(df$tot_NF), !anyNA(df$DOYs),
+            all(df$tot_F >= 0), all(df$tot_NF >= 0),
+            all(df$tot_F %% 1 == 0), all(df$tot_NF %% 1 == 0))
+  years <- sort(unique(df$year))
   list(N= nrow(df),
-       tot_F= df$tot_F,
-       tot_NF= df$tot_NF,
+       tot_F= as.integer(df$tot_F),
+       tot_NF= as.integer(df$tot_NF),
        Nyr= length(years),
-       year_id= as.integer(factor(df$year)),
+       year_id= match(df$year, years),
        DOYs= df$DOYs,
        year= df$year,
        year_vec = (years-mean(years))/sd(years),
@@ -76,7 +82,8 @@ fit_plant_model <- function(
 
 #use for sliding window model fitting
 fit_plant_mod=function(data, model,
-                       out_dir = "spp_models") {
+                       out_dir = "spp_models",
+                       keep_vars = c("beta_mu", "mu", "width", "alpha_year", "u_plot", "u_plot_mu")) {
 
   species_name=unique(data$species)
   sp_df= data%>%filter(species == species_name)
@@ -88,13 +95,12 @@ fit_plant_mod=function(data, model,
 
   plant_data= make_plant_data(sp_df, data)
 
-  #create dir that contains both csv and model files
-  fit_dir= file.path(out_dir, paste0("phenology_", window_id))
+  dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 
-  species_csv_dir= file.path(fit_dir, "cmdstan_csv")
-
-  #make sure output dir exists
-  dir.create(species_csv_dir, recursive = TRUE)
+  #sampler CSVs are only needed until the draws are in memory
+  tmp_csv_dir= file.path(tempdir(), paste0("phenology_", window_id))
+  dir.create(tmp_csv_dir, recursive = TRUE, showWarnings = FALSE)
+  on.exit(unlink(tmp_csv_dir, recursive = TRUE), add = TRUE)
 
   fit= model$sample(
     data= plant_data,
@@ -103,76 +109,49 @@ fit_plant_mod=function(data, model,
     parallel_chains= 4,
     iter_sampling= 2000,
     iter_warmup= 500,
-    output_dir= species_csv_dir,
-    save_warmup= FALSE) #to reduce size, not save warmup
+    output_dir= tmp_csv_dir,
+    save_warmup= FALSE)
 
-  fit_draws=fit$draws(format= "draws_df") #save only draws to reduce size
+  #only the parameters later steps use (eta is N long and unused)
+  fit_draws=fit$draws(variables= keep_vars, format= "draws_df")
+
+  #small convergence record for beta_mu, read before the CSVs are deleted
+  beta_sum=fit$summary(variables= "beta_mu")
+  sampler_diag=fit$diagnostic_summary(quiet= TRUE)
 
   saveRDS(list(fit_draws= fit_draws,
                meta= list(
-                 species= species_name,
+                 species= species_name,      #read by extract_beta_mu_win()
+                 species_name= species_name, #kept for older scripts
                  start_yr= start_yr,
                  end_yr= end_yr,
                  tsl= win_length,
-                 window_id = window_id)),
+                 window_id = window_id,
+                 beta_mu_rhat= beta_sum$rhat,
+                 beta_mu_ess_bulk= beta_sum$ess_bulk,
+                 beta_mu_ess_tail= beta_sum$ess_tail,
+                 n_divergent= sum(sampler_diag$num_divergent),
+                 n_max_treedepth= sum(sampler_diag$num_max_treedepth))),
           file = file.path(out_dir, paste0("phenology_", window_id, ".rds")))
 }
+
+#same as fit_plant_mod, but skips windows whose file already exists
 fit_plant_mod_ext = function(data, model,
                              out_dir = "spp_models",
-                             overwrite = FALSE) {
+                             overwrite = FALSE,
+                             keep_vars = c("beta_mu", "mu", "width", "alpha_year", "u_plot", "u_plot_mu")) {
 
   species_name = unique(data$species)
-  sp_df = data %>% dplyr::filter(species == species_name)
-
   yrs = data$year
-  start_yr = min(yrs)
-  end_yr = max(yrs)
-  win_length = length(unique(yrs))
-
-  window_id = paste0(species_name, "_", start_yr, "_", end_yr, "_", win_length)
-
-  # Expected output file
+  window_id = paste0(species_name, "_", min(yrs), "_", max(yrs), "_", length(unique(yrs)))
   rds_file = file.path(out_dir, paste0("phenology_", window_id, ".rds"))
 
-  # 🔹 Skip if model already exists
   if (file.exists(rds_file) && !overwrite) {
     message("Skipping ", window_id, " (already fit)")
     return(invisible(NULL))
   }
 
-  plant_data = make_plant_data(sp_df, data)
-
-  fit_dir = file.path(out_dir, paste0("phenology_", window_id))
-  species_csv_dir = file.path(fit_dir, "cmdstan_csv")
-
-  dir.create(species_csv_dir, recursive = TRUE, showWarnings = FALSE)
-
-  fit = model$sample(
-    data = plant_data,
-    seed = 123,
-    chains = 4,
-    parallel_chains = 4,
-    iter_sampling = 2000,
-    iter_warmup = 500,
-    output_dir = species_csv_dir,
-    save_warmup = FALSE
-  )
-
-  fit_draws = fit$draws(format = "draws_df")
-
-  saveRDS(
-    list(
-      fit_draws = fit_draws,
-      meta = list(
-        species = species_name,
-        start_yr = start_yr,
-        end_yr = end_yr,
-        tsl = win_length,
-        window_id = window_id
-      )
-    ),
-    file = rds_file
-  )
+  fit_plant_mod(data, model, out_dir = out_dir, keep_vars = keep_vars)
 
   message("Finished fitting ", window_id)
 }
@@ -302,6 +281,7 @@ plot_params= function(species_name, data,
 
   dev.off()
 }
+#use for full LT model param extraction
 extract_beta_mu <- function(
     species_name,
     data,
@@ -327,31 +307,47 @@ extract_beta_mu <- function(
 }
 
 #use for sliding window param extraction
-extract_beta_mu_win= function(mod_list, species_name) {
+extract_beta_mu_win= function(mod_list, species_name = NULL) {
+
+  window_pattern= "^phenology_(.+)_(\\d{4})_(\\d{4})_(\\d+)\\.rds$"
+  mod_list= mod_list[grepl(window_pattern, basename(mod_list))]
 
   if(!is.null(species_name)) {
+    file_species= sub(window_pattern, "\\1", basename(mod_list))
+    mod_list= mod_list[file_species == species_name] #exact species match
+  }
 
-    mod_list= mod_list[stringr::str_detect(mod_list, species_name)]
-  } #get only species-specific model files
+  if (length(mod_list) == 0) {
+    warning("No sliding-window model files found",
+            if (!is.null(species_name)) paste0(" for ", species_name), ".")
+    return(list())
+  }
 
-  beta_mu_list= lapply(mod_list, function(model_file) {
+  lapply(mod_list, function(model_file) {
 
-    # if (!file.exists(model_file)) {
-    #   stop("Model file not found: ", model_file)
-    # }
     obj= readRDS(model_file)
 
-    beta_mu_all= obj$fit_draws%>%select(dplyr::contains("beta_mu"))
+    if (is.null(obj$fit_draws) || !"beta_mu" %in% names(obj$fit_draws)) {
+      stop("No beta_mu draws in ", model_file)
+    }
 
-    beta_mu_draws=beta_mu_all%>%
-      mutate(species   = obj$meta$species,
-             start_yr  = obj$meta$start_yr,
-             end_yr    = obj$meta$end_yr,
-             tsl       = obj$meta$tsl,
-             window_id = obj$meta$window_id)
+    meta= obj$meta
+    sp= if (!is.null(meta$species)) meta$species else meta$species_name
+    tsl= if (!is.null(meta$tsl)) meta$tsl else
+      as.integer(sub(window_pattern, "\\4", basename(model_file)))
 
-    return(beta_mu_draws)
-  })}
+    or_na= function(x) if (is.null(x)) NA else x
+
+    data.frame(beta_mu      = as.numeric(obj$fit_draws$beta_mu),
+               species      = sp,
+               start_yr     = meta$start_yr,
+               end_yr       = meta$end_yr,
+               tsl          = tsl,
+               window_id    = meta$window_id,
+               beta_mu_rhat = or_na(meta$beta_mu_rhat),
+               n_divergent  = or_na(meta$n_divergent))
+  })
+}
 
 plot_plant_preds <- function(species_name, data,
                              model_dir = "C:\\pdumandanSLU\\PatD-SLU\\SLU\\phenology-project\\ZackPhen\\models\\",

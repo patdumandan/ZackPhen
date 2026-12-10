@@ -1,9 +1,12 @@
 make_sliding_windows=function(dat, species_name) {
 
-  dat=dat%>%filter(HoyeTaxon== species_name)
+  sp_col= if ("HoyeTaxon" %in% names(dat)) "HoyeTaxon" else "species"
+  yr_col= if ("Year" %in% names(dat)) "Year" else "year"
+
+  dat=dat[dat[[sp_col]] == species_name, ]
 
   step_size=1
-  year_var=dat$Year
+  year_var=dat[[yr_col]]
   nyrs=length(unique(year_var))
   years_all=sort(unique(year_var))
 
@@ -18,10 +21,79 @@ make_sliding_windows=function(dat, species_name) {
       yrs <- years_all[start:(start + nyr - 1)]
 
       slide_data [[length(slide_data) + 1]] <-
-        dat%>%filter(Year %in% yrs)
+        dat[dat[[yr_col]] %in% yrs, ]
     }}
   return(slide_data)
 }
+
+#use for full LT model param extraction
+extract_beta_mu <- function(
+    species_name,
+    data,
+    model_dir = "C:\\pdumandanSLU\\PatD-SLU\\SLU\\phenology-project\\ZackPhen\\models\\"
+) {
+
+  message("Extracting beta_mu for: ", species_name)
+
+  model_file <- file.path(model_dir, paste0("phenology_", species_name, ".rds"))
+
+  if (!file.exists(model_file)) {
+    stop("Model file not found: ", model_file)
+  }
+
+  fit <- readRDS(model_file)
+
+  beta_mu_draws <- fit$draws("beta_mu", format = "df")
+
+  beta_mu_draws %>%
+    transmute(
+      species = species_name,
+      beta_mu = beta_mu)
+}
+
+#use for sliding window param extraction
+extract_beta_mu_win= function(mod_list, species_name = NULL) {
+
+  window_pattern= "^phenology_(.+)_(\\d{4})_(\\d{4})_(\\d+)\\.rds$"
+  mod_list= mod_list[grepl(window_pattern, basename(mod_list))]
+
+  if(!is.null(species_name)) {
+    file_species= sub(window_pattern, "\\1", basename(mod_list))
+    mod_list= mod_list[file_species == species_name] #exact species match
+  }
+
+  if (length(mod_list) == 0) {
+    warning("No sliding-window model files found",
+            if (!is.null(species_name)) paste0(" for ", species_name), ".")
+    return(list())
+  }
+
+  lapply(mod_list, function(model_file) {
+
+    obj= readRDS(model_file)
+
+    if (is.null(obj$fit_draws) || !"beta_mu" %in% names(obj$fit_draws)) {
+      stop("No beta_mu draws in ", model_file)
+    }
+
+    meta= obj$meta
+    sp= if (!is.null(meta$species)) meta$species else meta$species_name
+    tsl= if (!is.null(meta$tsl)) meta$tsl else
+      as.integer(sub(window_pattern, "\\4", basename(model_file)))
+
+    or_na= function(x) if (is.null(x)) NA else x
+
+    data.frame(beta_mu      = as.numeric(obj$fit_draws$beta_mu),
+               species      = sp,
+               start_yr     = meta$start_yr,
+               end_yr       = meta$end_yr,
+               tsl          = tsl,
+               window_id    = meta$window_id,
+               beta_mu_rhat = or_na(meta$beta_mu_rhat),
+               n_divergent  = or_na(meta$n_divergent))
+  })
+}
+
 make_arth_data <- function(df, global_df) {
   #years in chronological order; year_id and year_vec must use the SAME order
   years <- sort(unique(df$Year))
