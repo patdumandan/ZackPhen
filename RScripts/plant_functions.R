@@ -309,18 +309,41 @@ extract_beta_mu <- function(
 #use for sliding window param extraction
 extract_beta_mu_win= function(mod_list, species_name = NULL) {
 
-  window_pattern= "^phenology_(.+)_(\\d{4})_(\\d{4})_(\\d+)\\.rds$"
-  mod_list= mod_list[grepl(window_pattern, basename(mod_list))]
+  #window files: phenology_<species>_<start>_<end>_<tsl>, with or without .rds
+  #(any case); the full-series fit phenology_<species>.rds does not match
+  window_pattern= "^phenology_(.+)_(\\d{4})_(\\d{4})_(\\d+)(\\.rds)?$"
+
+  mod_list= as.character(unlist(mod_list))
+  mod_list= mod_list[!dir.exists(mod_list)] #skip folders, e.g. old cmdstan_csv dirs
+
+  #an empty mod_list almost always means list.files() pointed at the wrong folder
+  if (length(mod_list) == 0) {
+    stop("mod_list is empty: no files were given. ",
+         "Check the folder path and pattern in list.files() (getwd() is ", getwd(), ").")
+  }
+
+  all_files= mod_list
+  is_window= grepl(window_pattern, basename(mod_list), ignore.case = TRUE)
+  mod_list= mod_list[is_window]
+  file_species= sub(window_pattern, "\\1", basename(mod_list), ignore.case = TRUE)
 
   if(!is.null(species_name)) {
-    file_species= sub(window_pattern, "\\1", basename(mod_list))
-    mod_list= mod_list[file_species == species_name] #exact species match
+    mod_list= mod_list[tolower(file_species) == tolower(species_name)] #exact species, any case
   }
 
   if (length(mod_list) == 0) {
     warning("No sliding-window model files found",
-            if (!is.null(species_name)) paste0(" for ", species_name), ".")
+            if (!is.null(species_name)) paste0(" for ", species_name), ". ",
+            length(all_files), " files given, ", sum(is_window), " look like window files",
+            if (sum(is_window) > 0) paste0(" (species: ", paste(sort(unique(file_species)), collapse = ", "), ")"),
+            ". First names seen: ", paste(head(basename(all_files), 5), collapse = ", "))
     return(list())
+  }
+
+  missing= mod_list[!file.exists(mod_list)]
+  if (length(missing) > 0) {
+    stop("Cannot open ", missing[1], ". If list.files() was run without ",
+         "full.names = TRUE, add it so the paths include the folder.")
   }
 
   lapply(mod_list, function(model_file) {
@@ -334,7 +357,7 @@ extract_beta_mu_win= function(mod_list, species_name = NULL) {
     meta= obj$meta
     sp= if (!is.null(meta$species)) meta$species else meta$species_name
     tsl= if (!is.null(meta$tsl)) meta$tsl else
-      as.integer(sub(window_pattern, "\\4", basename(model_file)))
+      as.integer(sub(window_pattern, "\\4", basename(model_file), ignore.case = TRUE))
 
     or_na= function(x) if (is.null(x)) NA else x
 
