@@ -7,10 +7,10 @@ library(ggpubr)
 library(scales)
 
 #call model output names
-mod_list=list.files(path="/scratch/project_2017453/spp_models",
+mod_list=list.files(path="~/ZackPhen/spp_models",
                     pattern = "\\.rds$", full.names=TRUE)
 
-arth_list=list.files(path="/scratch/project_2017453/arth_models",
+arth_list=list.files(path="~/ZackPhen/arth_models",
                      pattern = "\\.rds$", full.names=TRUE)
 
 #extract relevant global trend param
@@ -256,8 +256,8 @@ slope_df_all <- imap_dfr(betamu_list, function(dat, taxon_name) {
       CI_width     = CI_high - CI_low,
 
       # Posterior probabilities of direction
-      prob_positive = length(beta_mu > 0, na.rm = TRUE)/length(beta_mu),
-      prob_negative = length(beta_mu < 0, na.rm = TRUE)/length(beta_mu),
+      prob_positive = mean(beta_mu > 0, na.rm = TRUE),
+      prob_negative = mean(beta_mu < 0, na.rm = TRUE),
 
       # Direction certainty: high if most draws agree on sign
       direction_certainty = pmax(prob_positive, prob_negative),

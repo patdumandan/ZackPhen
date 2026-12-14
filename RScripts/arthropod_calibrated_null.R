@@ -32,8 +32,8 @@ FIT_DIR   <- "C:\\pdumandanSLU\\PatD-SLU\\SLU\\phenology-project\\ZackPhen\\data
 DRAW_DIR  <- "."                     # optional draws_Muscidae.rds etc.
 OUT_DIR   <- "calibrated_null_results"
 TAXA      <- c("Muscidae")           # pilot; expand to all taxa after checking
-N_SIM     <- 3L                      # PILOT. final: e.g. 200 or more if feasible
-LENGTHS   <- c(5L, 15L, 25L)  # pilot; use 5:28 for full coverage
+N_SIM     <- 5L                      # FIRST TEST RUN: restore to 200L afterwards
+LENGTHS   <- c(5L, 10L, 15L)         # FIRST TEST RUN: restore to 5L:28L afterwards
 NOISE     <- c("iid", "ar1")        # stationary annual peak deviations
 AR1_RHO   <- 0.5                     # prespecified sensitivity, not fitted
 THRESHOLD <- 0.80
@@ -66,6 +66,8 @@ raw_data <- raw_data[order(raw_data$HoyeTaxon, raw_data$Year, raw_data$DOY), ]
 if (anyNA(raw_data[,required])) stop("Missing values in required columns")
 if (any(!is.finite(raw_data$DOYs)) || any(raw_data$TrapDays <= 0) ||
     any(raw_data$TotalCatch1 < 0)) stop("Unexpected DOYs, TrapDays, or counts")
+GLOBAL_DOY_SD   <- sd(raw_data$DOY)
+GLOBAL_DOY_MEAN <- mean(raw_data$DOY)
 
 stan_model <- cmdstan_model(STAN_FILE)
 
@@ -100,9 +102,10 @@ make_stan_data <- function(d) {
   plots <- sort(unique(d$plot_id))
   stopifnot(length(years) >= 5L)
   list(N=nrow(d), Nplots=length(plots), Nyr=length(years),
-       DOY_sd=sd(d$DOY), DOY_mean=mean(d$DOY),
+       DOY_sd=GLOBAL_DOY_SD, DOY_mean=GLOBAL_DOY_MEAN,
        plot_id=as.integer(match(d$plot_id, plots)),
        year_id=as.integer(match(d$Year, years)),
+       year=as.integer(d$Year),
        y=as.integer(d$TotalCatch1), obs_days=as.numeric(d$TrapDays),
        DOYs=as.numeric(d$DOYs),
        year_vec=as.numeric((years-mean(years))/sd(years)))
