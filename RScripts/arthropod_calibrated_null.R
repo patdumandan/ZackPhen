@@ -80,13 +80,13 @@ SHORT_TSL_MAX <- 15L
 
 # Observed-data fits (done once, cached): full-quality MCMC
 CHAINS        <- 3L
-ITER_WARMUP   <- 500L
-ITER_SAMPLING <- 2000L
+ITER_WARMUP   <- 1000L
+ITER_SAMPLING <- 1000L
 
 # Simulated-data fits: only slope mean/sign/precision are needed
 FIT_METHOD_SIM    <- "mcmc"          # "mcmc" (recommended for the final run), "laplace" or "pathfinder"
 SIM_CHAINS        <- 2L
-SIM_ITER_WARMUP   <- 300L
+SIM_ITER_WARMUP   <- 500L
 SIM_ITER_SAMPLING <- 500L
 APPROX_DRAWS      <- 1000L           # draws for laplace / pathfinder
 SIM_MAX_TSL       <- 15L             # simulate every length from 5 to 15 (matches SHORT_TSL_MAX)
@@ -98,7 +98,7 @@ VALIDATE_APPROX   <- TRUE
 N_VALIDATE        <- 20L
 
 # Parallel workers (each runs one replicate or one observed window at a time)
-N_WORKERS <- max(1L, parallel::detectCores() - 1L)
+N_WORKERS <- 5L                      # 6 physical cores, leave one free
 # ---------------------------------------------------------------------------
 
 NOISE_ALL <- c("iid", "ar1")         # fixed order so seeds don't depend on NOISE
@@ -164,7 +164,11 @@ load_draws <- function(taxon) {
             "width_bar", "sigma_width")
   if (!all(need %in% colnames(out)))
     stop("Missing draw columns: ", paste(setdiff(need,colnames(out)),collapse=", "))
-  out[, grepl(DRAW_KEEP, colnames(out)), drop=FALSE]
+  out <- out[, grepl(DRAW_KEEP, colnames(out)), drop=FALSE]
+  # Strip posterior's draws_matrix class: its `[` keeps rows as 1-row
+  # matrices without names, which emptied the init lists.
+  matrix(as.numeric(out), nrow=nrow(out),
+         dimnames=list(NULL, colnames(out)))
 }
 
 # Match chronological year IDs and plot IDs. DOYs is kept on the originally
@@ -235,7 +239,15 @@ INIT_SCALARS <- c("alpha", "phi", "sigma_year", "sigma_plot", "mu_bar",
                   "sigma_mu", "beta_mu", "sigma_mu_plot", "width_bar",
                   "sigma_width")
 make_init <- function(draw) {
+  if (is.matrix(draw) || is.data.frame(draw)) {
+    if (nrow(draw) != 1L) stop("make_init expects one posterior draw")
+    draw <- setNames(as.numeric(draw[1, ]), colnames(draw))
+  }
   keep <- intersect(INIT_SCALARS, names(draw))
+  if (!length(keep)) {
+    message("No init values found in draw; using Stan's default random inits")
+    return(NULL)
+  }
   vals <- as.list(as.numeric(draw[keep]))
   names(vals) <- keep
   for (k in setdiff(keep, c("alpha", "mu_bar", "beta_mu")))
