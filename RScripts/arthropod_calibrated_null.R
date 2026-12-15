@@ -20,9 +20,12 @@
 # peak deviations are regenerated each replicate, while slope is constant.
 #
 # COMPUTATIONAL DESIGN (cost = replicates x noise models x windows fits):
-#  1. Simulated records are fitted only for windows with TSL <= SIM_MAX_TSL
-#     (+ the full record), optionally thinned to every SIM_WINDOW_STEP-th
-#     start year. Observed data are always fitted for ALL windows.
+#  1. Simulated records are fitted for EVERY window length from 5 to
+#     SIM_MAX_TSL (+ the full record), with start years spaced
+#     SIM_WINDOW_STEP apart. Neighbouring start years overlap heavily, so
+#     thinning them loses little, while keeping every length lets the
+#     agreement threshold land on any TSL. Observed data are always fitted
+#     for ALL windows of every length in LENGTHS.
 #  2. Simulated fits use a cheaper sampler (SIM_* settings) and start from
 #     the generating posterior draw. FIT_METHOD_SIM can be switched to
 #     "laplace" or "pathfinder" (10-100x faster) after validating them with
@@ -35,6 +38,17 @@
 #  5. Every replicate is checkpointed to OUT_DIR/sim_checkpoints; rerunning
 #     the script skips finished replicates.
 #  6. Default N_SIM = 100 and iid noise first; add "ar1" if borderline.
+#
+# RUN-TIME GUIDE (29 observed years, 6 cores -> 5 workers):
+#  - Observed: 324 windows (TSL 5-28) + full record, full MCMC, run once and
+#    cached in observed_fit_cache/.
+#  - Simulated: 78 fits per replicate (TSL 5-15, start years 3 apart).
+#    100 iid replicates = 7,800 fits: roughly 13 h with MCMC at ~30 s/fit,
+#    or about 2 h with Laplace if approx_vs_mcmc_<taxon>.csv shows its
+#    slopes and signs match MCMC.
+#  - Do a first run with N_SIM <- 3L to time a fit and run the Laplace check
+#    (FIT_METHOD_SIM <- "laplace"), then choose the method for the full run.
+#    Keep MCMC for the observed fits either way.
 # ============================================================================
 
 suppressPackageStartupMessages({
@@ -52,8 +66,9 @@ FIT_DIR   <- "~/ZackPhen/arth_models"                     # phenology_Muscidae.r
 DRAW_DIR  <- "~/ZackPhen/draws"                     # optional draws_Muscidae.rds etc.
 OUT_DIR   <- "calibrated_null_results"
 TAXA      <- c("Muscidae")           # pilot; expand to all taxa after checking
-N_SIM     <- 100L                    # 100 gives tail probabilities down to ~0.01
-LENGTHS   <- c(5L, 10L, 15L, 20L, 25L, 29L)   # observed windows; 5L:28L for full coverage
+N_SIM     <- 3L                      # PRELIM MCMC RUN: restore 100L for the full run
+                                     # (100 gives tail probabilities down to ~0.01)
+LENGTHS   <- 5L:28L                 # every window length for the observed data
 NOISE     <- c("iid")                # run iid first; add "ar1" if result is borderline
 AR1_RHO   <- 0.5                     # prespecified sensitivity, not fitted
 THRESHOLD <- 0.90
@@ -69,13 +84,13 @@ ITER_WARMUP   <- 500L
 ITER_SAMPLING <- 2000L
 
 # Simulated-data fits: only slope mean/sign/precision are needed
-FIT_METHOD_SIM    <- "mcmc"          # "mcmc" (default), "laplace" or "pathfinder"
+FIT_METHOD_SIM    <- "mcmc"          # "mcmc" (recommended for the final run), "laplace" or "pathfinder"
 SIM_CHAINS        <- 2L
 SIM_ITER_WARMUP   <- 300L
 SIM_ITER_SAMPLING <- 500L
 APPROX_DRAWS      <- 1000L           # draws for laplace / pathfinder
-SIM_MAX_TSL       <- SHORT_TSL_MAX   # simulate only windows used by the global check
-SIM_WINDOW_STEP   <- 2L              # fit every 2nd start year in simulations (1L = all)
+SIM_MAX_TSL       <- 15L             # simulate every length from 5 to 15 (matches SHORT_TSL_MAX)
+SIM_WINDOW_STEP   <- 3L              # simulated start years spaced 3 apart (1L = all)
 
 # Before trusting laplace/pathfinder, compare them with MCMC on this many
 # observed windows (written to approx_vs_mcmc_<taxon>.csv).
@@ -421,6 +436,7 @@ first_sustained <- function(tsl, agreement, cutoff) {
 run_replicate <- function(b, taxon, noise, d, win_sim, full_draws, ckdir) {
   ckpt <- file.path(ckdir, sprintf("sim_%s_%s_%03d.rds", taxon, noise, b))
   if (file.exists(ckpt)) return(readRDS(ckpt))
+  t0 <- proc.time()[["elapsed"]]
   noise_id <- match(noise, NOISE_ALL)
   set.seed(SEED + 100000L*b + 1000L*noise_id)
   res <- tryCatch({
@@ -439,7 +455,11 @@ run_replicate <- function(b, taxon, noise, d, win_sim, full_draws, ckdir) {
       min_full_sustained=first_sustained(curve$TSL,curve$agreement_full,THRESHOLD),
       min_truth_sustained=first_sustained(curve$TSL,curve$agreement_truth,THRESHOLD),
       full_correct=sign(curve$full_slope[1])==sign(curve$true_beta[1]))
-    list(curve=curve, threshold=thr)
+    secs <- proc.time()[["elapsed"]] - t0
+    message(sprintf("Replicate %d (%s): %.1f min for %d fits (%.1f s/fit); %d failed fits",
+                    b, noise, secs/60, length(win_sim), secs/length(win_sim),
+                    sum(curve$n_failed)))
+    list(curve=curve, threshold=thr, seconds=secs)
   }, error=function(e) {
     message("Replicate ", b, " (", noise, ") failed: ", conditionMessage(e))
     NULL
@@ -498,8 +518,14 @@ for (taxon in TAXA) {
   message("Observed fits: ",length(win)," windows (including full record)")
   cachedir <- file.path(OUT_DIR, "observed_fit_cache",taxon)
   dir.create(cachedir,recursive=TRUE,showWarnings=FALSE)
+  t_obs <- proc.time()[["elapsed"]]
   observed_fit <- run_observed_parallel(d, win, SEED+10L, init=obs_init,
                                         cache_prefix=file.path(cachedir,"observed"))
+  t_obs <- proc.time()[["elapsed"]] - t_obs
+  message(sprintf("Observed fits done in %.1f min (cached windows are reused on reruns); %d failed",
+                  t_obs/60, sum(!is.finite(observed_fit$slope))))
+  bad <- sum(observed_fit$rhat > 1.01 | observed_fit$ess_bulk < 400, na.rm=TRUE)
+  if (bad) message("  ", bad, " observed windows have Rhat > 1.01 or bulk ESS < 400")
   write.csv(observed_fit,file.path(OUT_DIR,paste0(taxon,"_observed_fits.csv")),
             row.names=FALSE)
   obs <- metric_curve(observed_fit)
@@ -536,6 +562,19 @@ for (taxon in TAXA) {
                           future.packages=c("cmdstanr","posterior"))
     reps <- Filter(Negate(is.null), reps)
     message("  Finished ", length(reps), "/", N_SIM, " replicates")
+    # Timing from replicates fitted in this session (not loaded from checkpoints)
+    secs <- unlist(lapply(reps, `[[`, "seconds"))
+    if (length(secs)) {
+      per_rep <- mean(secs)
+      message(sprintf(paste0("  Timing: %.1f min per replicate, %.1f s per fit. ",
+                             "Estimated time for 100 replicates on %d workers: %.1f h"),
+                      per_rep/60, per_rep/length(win_sim), N_WORKERS,
+                      100*per_rep/N_WORKERS/3600))
+    }
+    sim_curves <- do.call(rbind, lapply(reps, `[[`, "curve"))
+    message(sprintf("  Simulated fits failed: %d of %d windows",
+                    sum(sim_curves$n_failed),
+                    sum(sim_curves$n_failed + sim_curves$n_windows)))
     all_sim    <- c(all_sim,    lapply(reps, `[[`, "curve"))
     thresholds <- c(thresholds, lapply(reps, `[[`, "threshold"))
   }
