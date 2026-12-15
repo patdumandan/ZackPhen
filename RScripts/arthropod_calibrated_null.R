@@ -8,7 +8,8 @@
 # reference change directional agreement relative to known simulated truth?
 #
 # Data: arth_datA.csv, arth_phen2.stan, phenology_<taxon>.rds (original full fit)
-# Requirements: R, cmdstanr, posterior, ggplot2; CmdStan installed.
+# Requirements: R, cmdstanr, posterior, ggplot2, future, future.apply;
+# CmdStan installed.
 # Important: some saved CmdStanR fit objects require their original CSV files.
 # If loading a full fit fails, run export_arthropod_draws.R on the original
 # machine, then set DRAW_DIR to the directory containing draws_<taxon>.rds.
@@ -17,43 +18,84 @@
 # is a PARAMETRIC MODEL-CHECK / sensitivity analysis, not a fully independent
 # test of causal biological nonstationarity. The model's stationary annual
 # peak deviations are regenerated each replicate, while slope is constant.
+#
+# COMPUTATIONAL DESIGN (cost = replicates x noise models x windows fits):
+#  1. Simulated records are fitted only for windows with TSL <= SIM_MAX_TSL
+#     (+ the full record), optionally thinned to every SIM_WINDOW_STEP-th
+#     start year. Observed data are always fitted for ALL windows.
+#  2. Simulated fits use a cheaper sampler (SIM_* settings) and start from
+#     the generating posterior draw. FIT_METHOD_SIM can be switched to
+#     "laplace" or "pathfinder" (10-100x faster) after validating them with
+#     VALIDATE_APPROX against MCMC on observed windows.
+#  3. Replicates (and observed windows) run in parallel R workers via
+#     future multisession (works on Windows); chains run sequentially
+#     inside each worker.
+#  4. Each fit writes CmdStan CSVs to a temporary folder deleted right after
+#     beta_mu is extracted.
+#  5. Every replicate is checkpointed to OUT_DIR/sim_checkpoints; rerunning
+#     the script skips finished replicates.
+#  6. Default N_SIM = 100 and iid noise first; add "ar1" if borderline.
 # ============================================================================
 
 suppressPackageStartupMessages({
   library(cmdstanr)
   library(posterior)
   library(ggplot2)
+  library(future)
+  library(future.apply)
 })
 
 # -------- User settings ------------------------------------------------------
-DATA_CSV  <- "C:\\pdumandanSLU\\PatD-SLU\\SLU\\phenology-project\\ZackPhen\\datacal_simulation\\arth_datA.csv"
-STAN_FILE <- "C:\\pdumandanSLU\\PatD-SLU\\SLU\\phenology-project\\ZackPhen\\datacal_simulation\\arth_phen2.stan"
-FIT_DIR   <- "C:\\pdumandanSLU\\PatD-SLU\\SLU\\phenology-project\\ZackPhen\\datacal_simulation\\arth_models\\models"                     # phenology_Muscidae.rds etc.
-DRAW_DIR  <- "."                     # optional draws_Muscidae.rds etc.
+DATA_CSV  <- "~/ZackPhen/data/arth_datA.csv"
+STAN_FILE <- "~/ZackPhen/RScripts/arth_phen2.stan"
+FIT_DIR   <- "~/ZackPhen/arth_models"                     # phenology_Muscidae.rds etc.
+DRAW_DIR  <- "~/ZackPhen/draws"                     # optional draws_Muscidae.rds etc.
 OUT_DIR   <- "calibrated_null_results"
 TAXA      <- c("Muscidae")           # pilot; expand to all taxa after checking
-N_SIM     <- 5L                      # FIRST TEST RUN: restore to 200L afterwards
-LENGTHS   <- c(5L, 10L, 15L)         # FIRST TEST RUN: restore to 5L:28L afterwards
-NOISE     <- c("iid", "ar1")        # stationary annual peak deviations
+N_SIM     <- 100L                    # 100 gives tail probabilities down to ~0.01
+LENGTHS   <- c(5L, 10L, 15L, 20L, 25L, 29L)   # observed windows; 5L:28L for full coverage
+NOISE     <- c("iid")                # run iid first; add "ar1" if result is borderline
 AR1_RHO   <- 0.5                     # prespecified sensitivity, not fitted
-THRESHOLD <- 0.80
+THRESHOLD <- 0.90
 SEED      <- 20261207L
-# Sampling settings: increase for manuscript analyses after convergence checks
-CHAINS <- 2L
-ITER_WARMUP <- 250L
-ITER_SAMPLING <- 500L
-PARALLEL_CHAINS <- 2L
-# Fit observed windows once, then simulate and fit identical windows.
-# Heavy computational cost: (N_SIM * models + 1 observed) * many windows.
-# Each year window uses observed-year order (matching make_sliding_windows).
-# If your study defines TSL by consecutive CALENDAR years, change this.
+
+# Pre-specified short-window region for the global check. Choose BEFORE
+# inspecting the null comparison.
+SHORT_TSL_MAX <- 15L
+
+# Observed-data fits (done once, cached): full-quality MCMC
+CHAINS        <- 3L
+ITER_WARMUP   <- 500L
+ITER_SAMPLING <- 2000L
+
+# Simulated-data fits: only slope mean/sign/precision are needed
+FIT_METHOD_SIM    <- "mcmc"          # "mcmc" (default), "laplace" or "pathfinder"
+SIM_CHAINS        <- 2L
+SIM_ITER_WARMUP   <- 300L
+SIM_ITER_SAMPLING <- 500L
+APPROX_DRAWS      <- 1000L           # draws for laplace / pathfinder
+SIM_MAX_TSL       <- SHORT_TSL_MAX   # simulate only windows used by the global check
+SIM_WINDOW_STEP   <- 2L              # fit every 2nd start year in simulations (1L = all)
+
+# Before trusting laplace/pathfinder, compare them with MCMC on this many
+# observed windows (written to approx_vs_mcmc_<taxon>.csv).
+VALIDATE_APPROX   <- TRUE
+N_VALIDATE        <- 20L
+
+# Parallel workers (each runs one replicate or one observed window at a time)
+N_WORKERS <- max(1L, parallel::detectCores() - 1L)
 # ---------------------------------------------------------------------------
 
+NOISE_ALL <- c("iid", "ar1")         # fixed order so seeds don't depend on NOISE
 set.seed(SEED)
 dir.create(OUT_DIR, showWarnings=FALSE, recursive=TRUE)
+OUT_DIR   <- normalizePath(OUT_DIR, winslash="/")   # absolute path for workers
+STAN_FILE <- normalizePath(STAN_FILE, winslash="/", mustWork=FALSE)
 stopifnot(file.exists(DATA_CSV), file.exists(STAN_FILE),
           N_SIM >= 1L, THRESHOLD > 0, THRESHOLD < 1,
-          abs(AR1_RHO) < 1)
+          abs(AR1_RHO) < 1, all(NOISE %in% NOISE_ALL),
+          FIT_METHOD_SIM %in% c("mcmc", "laplace", "pathfinder"),
+          SIM_WINDOW_STEP >= 1L)
 
 raw_data <- read.csv(DATA_CSV, stringsAsFactors=FALSE, check.names=FALSE)
 required <- c("HoyeTaxon", "Year", "DOY", "DOYs", "plot_id", "TrapDays", "TotalCatch1")
@@ -69,7 +111,22 @@ if (any(!is.finite(raw_data$DOYs)) || any(raw_data$TrapDays <= 0) ||
 GLOBAL_DOY_SD   <- sd(raw_data$DOY)
 GLOBAL_DOY_MEAN <- mean(raw_data$DOY)
 
-stan_model <- cmdstan_model(STAN_FILE)
+# Compile once in the main session. Workers call get_model(), which finds
+# the up-to-date executable and does not recompile.
+CMDSTAN_PATH <- cmdstanr::cmdstan_path()
+get_model <- function() {
+  if (!exists(".arth_model", envir=globalenv(), inherits=FALSE)) {
+    cmdstanr::set_cmdstan_path(CMDSTAN_PATH)
+    assign(".arth_model", cmdstanr::cmdstan_model(STAN_FILE), envir=globalenv())
+  }
+  get(".arth_model", envir=globalenv())
+}
+invisible(get_model())
+
+# Keep only the columns the simulation and inits use. Full fits also hold
+# eta[] and y_pred[] (length N each), which would make every transfer to a
+# worker very large.
+DRAW_KEEP <- "^(alpha|phi|sigma_[a-z_]+|mu_bar|beta_mu|width_bar|u_plot(_mu)?\\[[0-9]+\\])$"
 
 load_draws <- function(taxon) {
   exported <- file.path(DRAW_DIR, paste0("draws_", taxon, ".rds"))
@@ -92,7 +149,7 @@ load_draws <- function(taxon) {
             "width_bar", "sigma_width")
   if (!all(need %in% colnames(out)))
     stop("Missing draw columns: ", paste(setdiff(need,colnames(out)),collapse=", "))
-  out
+  out[, grepl(DRAW_KEEP, colnames(out)), drop=FALSE]
 }
 
 # Match chronological year IDs and plot IDs. DOYs is kept on the originally
@@ -155,6 +212,22 @@ param_vec <- function(draw, key, n) {
   vapply(seq_len(n), function(i) param(draw, sprintf("%s[%d]",key,i)),numeric(1))
 }
 
+# Initial values from one posterior draw (or posterior means). Only scalar
+# parameters are set: their dimensions don't change between windows, while
+# year- and plot-level vectors do. Unset parameters get CmdStan's default
+# random inits.
+INIT_SCALARS <- c("alpha", "phi", "sigma_year", "sigma_plot", "mu_bar",
+                  "sigma_mu", "beta_mu", "sigma_mu_plot", "width_bar",
+                  "sigma_width")
+make_init <- function(draw) {
+  keep <- intersect(INIT_SCALARS, names(draw))
+  vals <- as.list(as.numeric(draw[keep]))
+  names(vals) <- keep
+  for (k in setdiff(keep, c("alpha", "mu_bar", "beta_mu")))
+    vals[[k]] <- max(vals[[k]], 1e-3)          # strictly positive
+  function() vals
+}
+
 # One row of posterior draw(s) must correspond to the same full-fit model.
 # Plot identifiers in the full model were dense_rank(Plot.ID) and sorted.
 # We use the full taxon's set of plots for parameter indexing, even if a
@@ -200,13 +273,15 @@ simulate_counts <- function(template, one_draw, model, rho) {
   template
 }
 
-windows_for <- function(d, lengths) {
+# step > 1 thins overlapping windows (every step-th start year); max_tsl
+# drops longer windows. The full record is always included.
+windows_for <- function(d, lengths, step=1L, max_tsl=Inf) {
   years <- sort(unique(d$Year))
   out <- list(list(start=min(years), end=max(years),
                    TSL=length(years), full=TRUE, years=years))
   for (L in sort(unique(lengths))) {
-    if (L >= length(years)) next
-    for (i in seq_len(length(years)-L+1L)) {
+    if (L >= length(years) || L > max_tsl) next
+    for (i in seq(1L, length(years)-L+1L, by=step)) {
       block <- years[i:(i+L-1L)]
       out[[length(out)+1L]] <- list(start=min(block),end=max(block),
                                    TSL=L,full=FALSE,years=block)
@@ -215,63 +290,116 @@ windows_for <- function(d, lengths) {
   out
 }
 
-fit_window <- function(d, seed, cache_file=NULL) {
+# method: "mcmc", "laplace" or "pathfinder". sim=TRUE uses the cheaper
+# SIM_* MCMC settings. Chains run in parallel only when not inside a worker.
+fit_window <- function(d, seed, method="mcmc", sim=FALSE, init=NULL,
+                       cache_file=NULL, parallel_chains=1L) {
   # Cache observed fits, but not Monte Carlo fits. Save only summaries.
   if (!is.null(cache_file) && file.exists(cache_file)) return(readRDS(cache_file))
-  fit <- stan_model$sample(data=make_stan_data(d),
-           seed=as.integer(seed), chains=CHAINS,
-           parallel_chains=PARALLEL_CHAINS,
-           iter_warmup=ITER_WARMUP, iter_sampling=ITER_SAMPLING,
-           refresh=0, save_warmup=FALSE)
-  b <- as.numeric(fit$draws(variables="beta_mu",format="draws_matrix")[,1])
-  ci <- as.numeric(quantile(b,c(0.025,0.975)))
-  ppos <- mean(b > 0)
-  diag <- fit$summary(variables="beta_mu")
-  ans <- list(slope=mean(b), ci_low=ci[1],ci_high=ci[2],
-              precision=1/diff(ci), certainty=max(ppos,1-ppos),
-              prob_positive=ppos, rhat=diag$rhat[1],
-              ess_bulk=diag$ess_bulk[1])
-  if (!is.null(cache_file)) saveRDS(ans, cache_file)
+  failed <- list(slope=NA_real_, ci_low=NA_real_, ci_high=NA_real_,
+                 precision=NA_real_, certainty=NA_real_,
+                 prob_positive=NA_real_, rhat=NA_real_, ess_bulk=NA_real_)
+  tmp <- tempfile("cmdstan_")                  # deleted after extraction
+  dir.create(tmp, recursive=TRUE, showWarnings=FALSE)
+  on.exit(unlink(tmp, recursive=TRUE, force=TRUE), add=TRUE)
+  model <- get_model()
+  data <- make_stan_data(d)
+  ans <- tryCatch({
+    fit <- switch(method,
+      mcmc = model$sample(data=data, seed=as.integer(seed),
+               chains=if (sim) SIM_CHAINS else CHAINS,
+               parallel_chains=parallel_chains,
+               iter_warmup=if (sim) SIM_ITER_WARMUP else ITER_WARMUP,
+               iter_sampling=if (sim) SIM_ITER_SAMPLING else ITER_SAMPLING,
+               init=init, refresh=0, save_warmup=FALSE,
+               output_dir=tmp, show_messages=FALSE),
+      laplace = model$laplace(data=data, seed=as.integer(seed), init=init,
+               draws=APPROX_DRAWS, refresh=0, output_dir=tmp,
+               show_messages=FALSE),
+      pathfinder = model$pathfinder(data=data, seed=as.integer(seed),
+               init=init, draws=APPROX_DRAWS, refresh=0, output_dir=tmp,
+               show_messages=FALSE),
+      stop("Unknown fit method: ", method))
+    b <- as.numeric(fit$draws(variables="beta_mu",format="draws_matrix")[,1])
+    ci <- as.numeric(quantile(b,c(0.025,0.975)))
+    ppos <- mean(b > 0)
+    diag <- if (method == "mcmc") fit$summary(variables="beta_mu") else
+            data.frame(rhat=NA_real_, ess_bulk=NA_real_)
+    list(slope=mean(b), ci_low=ci[1],ci_high=ci[2],
+         precision=1/diff(ci), certainty=max(ppos,1-ppos),
+         prob_positive=ppos, rhat=diag$rhat[1],
+         ess_bulk=diag$ess_bulk[1])
+  }, error=function(e) {
+    message("Fit failed (", method, ", seed ", seed, "): ", conditionMessage(e))
+    failed
+  })
+  if (!is.null(cache_file) && is.finite(ans$slope)) saveRDS(ans, cache_file)
   ans
 }
 
-run_one_dataset <- function(d, window_index, seed, cache_prefix=NULL) {
+window_row <- function(w, result) {
+  data.frame(TSL=w$TSL, start_year=w$start,
+             end_year=w$end, calendar_span=w$end-w$start+1L,
+             full=w$full, slope=result$slope,
+             precision=result$precision,
+             certainty=result$certainty,
+             rhat=result$rhat, ess_bulk=result$ess_bulk)
+}
+
+# Sequential over windows (used inside a replicate worker).
+run_one_dataset <- function(d, window_index, seed, method="mcmc", sim=FALSE,
+                            init=NULL, cache_prefix=NULL) {
   rows <- vector("list", length(window_index))
   for (j in seq_along(window_index)) {
     w <- window_index[[j]]
     x <- d[d$Year %in% w$years, , drop=FALSE]
     path <- if (is.null(cache_prefix)) NULL else
       paste0(cache_prefix, "_",w$start,"_",w$end,"_",w$TSL,".rds")
-    result <- fit_window(x, seed+j, cache_file=path)
-    rows[[j]] <- data.frame(TSL=w$TSL, start_year=w$start,
-                            end_year=w$end, calendar_span=w$end-w$start+1L,
-                            full=w$full, slope=result$slope,
-                            precision=result$precision,
-                            certainty=result$certainty,
-                            rhat=result$rhat, ess_bulk=result$ess_bulk)
+    result <- fit_window(x, seed+j, method=method, sim=sim, init=init,
+                         cache_file=path)
+    rows[[j]] <- window_row(w, result)
   }
   do.call(rbind,rows)
 }
 
+# Parallel over windows (used for the observed data, fitted once).
+run_observed_parallel <- function(d, window_index, seed, init, cache_prefix,
+                                  method="mcmc") {
+  pc <- if (N_WORKERS > 1L) 1L else CHAINS
+  rows <- future_lapply(seq_along(window_index), function(j) {
+    w <- window_index[[j]]
+    x <- d[d$Year %in% w$years, , drop=FALSE]
+    path <- if (is.null(cache_prefix)) NULL else
+      paste0(cache_prefix, "_",w$start,"_",w$end,"_",w$TSL,".rds")
+    window_row(w, fit_window(x, seed+j, method=method, sim=FALSE,
+                             init=init, cache_file=path, parallel_chains=pc))
+  }, future.seed=TRUE, future.chunk.size=1L,
+     future.packages=c("cmdstanr","posterior"))
+  do.call(rbind, rows)
+}
+
 # All windows of a given length are dependent. Average within a simulated
-# record, then summarize across INDEPENDENT simulated records.
+# record, then summarize across INDEPENDENT simulated records. Failed window
+# fits (NA slope) are dropped and counted in n_failed.
 metric_curve <- function(fitted, true_beta=NA_real_) {
   full <- fitted[fitted$full,]
   if (nrow(full) != 1L) stop("Exactly one full series is required")
+  if (!is.finite(full$slope)) stop("Full-record fit failed")
   short <- fitted[!fitted$full, ,drop=FALSE]
   short$agree_full <- as.numeric(sign(short$slope)==sign(full$slope))
   short$agree_truth <- if (is.na(true_beta) || true_beta == 0) NA_real_
                        else as.numeric(sign(short$slope)==sign(true_beta))
   rows <- split(short,short$TSL)
   do.call(rbind,lapply(rows,function(z) {
-    data.frame(TSL=z$TSL[1], n_windows=nrow(z),
-               agreement_full=mean(z$agree_full),
+    ok <- is.finite(z$slope)
+    data.frame(TSL=z$TSL[1], n_windows=sum(ok), n_failed=sum(!ok),
+               agreement_full=mean(z$agree_full, na.rm=TRUE),
                agreement_truth=if (all(is.na(z$agree_truth))) NA_real_
                                else mean(z$agree_truth,na.rm=TRUE),
-               mean_precision=mean(z$precision),
-               mean_certainty=mean(z$certainty),
-               slope_variability=if (nrow(z)>1) sd(z$slope) else NA_real_,
-               mean_abs_slope_difference=mean(abs(z$slope-full$slope)),
+               mean_precision=mean(z$precision, na.rm=TRUE),
+               mean_certainty=mean(z$certainty, na.rm=TRUE),
+               slope_variability=if (sum(ok)>1) sd(z$slope[ok]) else NA_real_,
+               mean_abs_slope_difference=mean(abs(z$slope-full$slope), na.rm=TRUE),
                full_slope=full$slope, true_beta=true_beta)
   }))
 }
@@ -285,6 +413,39 @@ first_sustained <- function(tsl, agreement, cutoff) {
         all(agreement[i:length(tsl)] >= cutoff)) return(as.integer(tsl[i]))
   }
   NA_integer_
+}
+
+# One simulated record: simulate, fit its windows, summarise, checkpoint.
+# Runs inside a worker. Seeds depend only on (b, noise), so results are the
+# same whether run sequentially or in parallel, and after a restart.
+run_replicate <- function(b, taxon, noise, d, win_sim, full_draws, ckdir) {
+  ckpt <- file.path(ckdir, sprintf("sim_%s_%s_%03d.rds", taxon, noise, b))
+  if (file.exists(ckpt)) return(readRDS(ckpt))
+  noise_id <- match(noise, NOISE_ALL)
+  set.seed(SEED + 100000L*b + 1000L*noise_id)
+  res <- tryCatch({
+    # Uniform sampling of joint posterior rows propagates uncertainty in
+    # calibrated nuisance parameters and the underlying constant slope.
+    selected <- full_draws[sample.int(nrow(full_draws),1),]
+    sim_data <- simulate_counts(d,selected,noise,AR1_RHO)
+    sim_fit <- run_one_dataset(sim_data, win_sim,
+                               SEED+100000L*b+1000L*noise_id,
+                               method=FIT_METHOD_SIM, sim=TRUE,
+                               init=make_init(selected))
+    curve <- metric_curve(sim_fit, attr(sim_data,"beta_true"))
+    curve$taxon <- taxon; curve$noise <- noise; curve$replicate <- b
+    thr <- data.frame(
+      taxon=taxon,noise=noise,replicate=b,
+      min_full_sustained=first_sustained(curve$TSL,curve$agreement_full,THRESHOLD),
+      min_truth_sustained=first_sustained(curve$TSL,curve$agreement_truth,THRESHOLD),
+      full_correct=sign(curve$full_slope[1])==sign(curve$true_beta[1]))
+    list(curve=curve, threshold=thr)
+  }, error=function(e) {
+    message("Replicate ", b, " (", noise, ") failed: ", conditionMessage(e))
+    NULL
+  })
+  if (!is.null(res)) saveRDS(res, ckpt)
+  res
 }
 
 # Null-tail probability: fraction of simulated records whose test statistic
@@ -315,50 +476,71 @@ compare_one <- function(obs, sims, taxon, noise) {
   do.call(rbind,out)
 }
 
+if (N_WORKERS > 1L) plan(multisession, workers=N_WORKERS) else plan(sequential)
+message("Running with ", N_WORKERS, " worker(s); simulated fits use ", FIT_METHOD_SIM)
+
 all_obs <- list(); all_sim <- list(); calib <- list(); thresholds <- list()
 for (taxon in TAXA) {
   message("=== ",taxon," ===")
   d <- raw_data[raw_data$HoyeTaxon==taxon, ,drop=FALSE]
   if (!nrow(d)) stop("Taxon missing from data: ", taxon)
   win <- windows_for(d,LENGTHS)
+  win_sim <- windows_for(d, LENGTHS, step=SIM_WINDOW_STEP, max_tsl=SIM_MAX_TSL)
   full_draws <- load_draws(taxon)
+  obs_init <- make_init(colMeans(full_draws))
   calib[[taxon]] <- data.frame(taxon=taxon,
       n_years=length(unique(d$Year)), min_year=min(d$Year),max_year=max(d$Year),
       beta_mu_mean=mean(full_draws[,"beta_mu"]),
       sigma_mu_mean=mean(full_draws[,"sigma_mu"]),
       n_windows=length(win)-1L,
+      n_sim_windows=length(win_sim)-1L,
       n_observations=nrow(d))
   message("Observed fits: ",length(win)," windows (including full record)")
   cachedir <- file.path(OUT_DIR, "observed_fit_cache",taxon)
   dir.create(cachedir,recursive=TRUE,showWarnings=FALSE)
-  observed_fit <- run_one_dataset(d,win,SEED+10L,
-                                 cache_prefix=file.path(cachedir,"observed"))
+  observed_fit <- run_observed_parallel(d, win, SEED+10L, init=obs_init,
+                                        cache_prefix=file.path(cachedir,"observed"))
   write.csv(observed_fit,file.path(OUT_DIR,paste0(taxon,"_observed_fits.csv")),
             row.names=FALSE)
   obs <- metric_curve(observed_fit)
   obs$taxon <- taxon
   all_obs[[taxon]] <- obs
 
+  # Check the fast approximation against MCMC on observed windows first.
+  if (FIT_METHOD_SIM != "mcmc" && VALIDATE_APPROX) {
+    pick <- win[unique(round(seq(1, length(win), length.out=min(N_VALIDATE, length(win)))))]
+    approx_fit <- run_observed_parallel(d, pick, SEED+10L, init=obs_init,
+                                        cache_prefix=NULL, method=FIT_METHOD_SIM)
+    key <- paste(observed_fit$start_year, observed_fit$TSL)
+    m <- observed_fit[match(paste(approx_fit$start_year, approx_fit$TSL), key), ]
+    cmp <- data.frame(TSL=approx_fit$TSL, start_year=approx_fit$start_year,
+                      slope_mcmc=m$slope, slope_approx=approx_fit$slope,
+                      precision_mcmc=m$precision, precision_approx=approx_fit$precision)
+    write.csv(cmp, file.path(OUT_DIR, paste0("approx_vs_mcmc_", taxon, ".csv")),
+              row.names=FALSE)
+    message(sprintf("%s vs MCMC: slope correlation %.3f, sign agreement %.2f",
+                    FIT_METHOD_SIM,
+                    cor(cmp$slope_mcmc, cmp$slope_approx, use="complete.obs"),
+                    mean(sign(cmp$slope_mcmc)==sign(cmp$slope_approx), na.rm=TRUE)))
+  }
+
+  ckdir <- file.path(OUT_DIR, "sim_checkpoints", taxon)
+  dir.create(ckdir, recursive=TRUE, showWarnings=FALSE)
   for (noise in NOISE) {
-    message("Noise model: ",noise)
-    for (b in seq_len(N_SIM)) {
-      # Uniform sampling of joint posterior rows propagates uncertainty in
-      # calibrated nuisance parameters and the underlying constant slope.
-      selected <- full_draws[sample.int(nrow(full_draws),1),]
-      sim_data <- simulate_counts(d,selected,noise,AR1_RHO)
-      sim_fit <- run_one_dataset(sim_data,win,SEED+100000L*b+1000L*match(noise,NOISE))
-      curve <- metric_curve(sim_fit, attr(sim_data,"beta_true"))
-      curve$taxon <- taxon; curve$noise <- noise; curve$replicate <- b
-      all_sim[[length(all_sim)+1L]] <- curve
-      thresholds[[length(thresholds)+1L]] <- data.frame(
-        taxon=taxon,noise=noise,replicate=b,
-        min_full_sustained=first_sustained(curve$TSL,curve$agreement_full,THRESHOLD),
-        min_truth_sustained=first_sustained(curve$TSL,curve$agreement_truth,THRESHOLD),
-        full_correct=sign(curve$full_slope[1])==sign(curve$true_beta[1]))
-      message("  Finished replicate ",b,"/",N_SIM)
-    }
+    message("Noise model: ",noise," (", N_SIM, " replicates x ",
+            length(win_sim), " windows)")
+    reps <- future_lapply(seq_len(N_SIM), run_replicate,
+                          taxon=taxon, noise=noise, d=d, win_sim=win_sim,
+                          full_draws=full_draws, ckdir=ckdir,
+                          future.seed=TRUE, future.chunk.size=1L,
+                          future.packages=c("cmdstanr","posterior"))
+    reps <- Filter(Negate(is.null), reps)
+    message("  Finished ", length(reps), "/", N_SIM, " replicates")
+    all_sim    <- c(all_sim,    lapply(reps, `[[`, "curve"))
+    thresholds <- c(thresholds, lapply(reps, `[[`, "threshold"))
   }
 }
+plan(sequential)
 observed <- do.call(rbind,all_obs)
 simulated <- do.call(rbind,all_sim)
 calibration <- do.call(rbind,calib)
@@ -375,6 +557,7 @@ write.csv(thresholds,file.path(OUT_DIR,"simulation_thresholds.csv"),row.names=FA
 
 # Plot observed curves vs pointwise null intervals; the intervals describe
 # variation in complete simulated monitoring records, not independent windows.
+# Null intervals only exist up to SIM_MAX_TSL.
 metrics_plot <- c("agreement_full", "slope_variability", "mean_precision",
                   "mean_certainty", "mean_abs_slope_difference")
 for (met in metrics_plot) {
@@ -396,8 +579,7 @@ for (met in metrics_plot) {
 
 # One pre-specified GLOBAL discrepancy summarizes the short-window region,
 # rather than interpreting separate pointwise intervals as multiple tests.
-# Choose the maximum TSL BEFORE inspecting the null comparison.
-SHORT_TSL_MAX <- 15L
+# SHORT_TSL_MAX is set in the user settings above.
 summary_stat <- function(curve, metric, min_L=5L,max_L=15L) {
   z <- curve[curve$TSL>=min_L & curve$TSL<=max_L,metric]
   if (length(z)==0 || any(!is.finite(z))) return(NA_real_)
@@ -425,4 +607,4 @@ write.csv(do.call(rbind,global_results),
           file.path(OUT_DIR,"global_short_window_checks.csv"),row.names=FALSE)
 
 message("Done. Results saved to ",normalizePath(OUT_DIR))
-message("IMPORTANT: inspect MCMC diagnostics and fit failures before interpreting results.")
+message("IMPORTANT: inspect MCMC diagnostics and fit failures (n_failed) before interpreting results.")
