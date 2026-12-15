@@ -10,8 +10,8 @@ library(ggridges)
 source("C:\\pdumandanSLU\\PatD-SLU\\SLU\\phenology-project\\ZackPhen\\Rscripts\\plant_functions.R")
 
 #data####
-dat_path="C:\\pdumandanSLU\\PatD-SLU\\SLU\\phenology-project\\ZackPhen\\data"
-dat_name=paste(dat_path, '\\plant_datA','.csv', sep = '')
+dat_path="~/ZackPhen/data"
+dat_name=paste(dat_path, '/plant_datA','.csv', sep = '')
 
 #dat_path = paste0(getwd(), "/data")
 #dat_name = paste(dat_path, '/plant_datA','.csv', sep = '')
@@ -23,7 +23,7 @@ species_list= unique(plant_datA$species)
 #model####
 plant_mod=cmdstan_model("RScripts/plant_phen6b.stan")
 
-fits= lapply(species_list, fit_species_model,data= plant_datA, model= plant_mod)
+fits= lapply(species_list, fit_plant_model,data= plant_datA, model= plant_mod)
 
 names(fits)= species_list
 
@@ -34,7 +34,7 @@ diagnost_output=lapply(species_list, run_model_diagnostics, data=plant_datA, par
 params_output=lapply(species_list, plot_params, data=plant_datA)
 
 #predictions####
-preds_output=lapply(species_list, plot_preds, data=plant_datA)
+preds_output=lapply(species_list, plot_plant_preds, data=plant_datA)
 
 #beta_mu####
 beta_mu_plant <- purrr::map_dfr(species_list, extract_beta_mu, data = plant_datA)
