@@ -1,74 +1,4 @@
-# ============================================================================
 # ZACKENBERG PLANTS: DATA-CALIBRATED CONSTANT-TREND NULL SIMULATIONS
-# (plant version of arthropod_calibrated_null.R; see PLANT CHANGES below)
-# ============================================================================
-# Purpose: Is window-to-window variation in estimated phenological trends
-# larger than expected under a CONSTANT underlying trend with stationary
-# year-to-year variation, given this taxon's sampling design and observation
-# process? Separately, how much does using the overlapping full record as a
-# reference change directional agreement relative to known simulated truth?
-#
-# Data: plant_datA.csv, the plant Stan model, phenology_<species>.rds
-# (original full-record fit from fit_plant_model())
-# Requirements: R, cmdstanr, posterior, ggplot2, future, future.apply;
-# CmdStan installed.
-# Important: some saved CmdStanR fit objects require their original CSV files.
-# If loading a full fit fails (its cmdstan_csv/<species> CSVs are gone),
-# export the draws on the original machine with
-#   saveRDS(fit$draws(format="draws_matrix"), "draws_<species>.rds")
-# and set DRAW_DIR to the directory containing draws_<species>.rds.
-#
-# PLANT CHANGES relative to the arthropod script:
-#  - Data columns: species/year/tot_F/tot_NF instead of
-#    HoyeTaxon/Year/TotalCatch1/TrapDays.
-#  - Stan data list matches make_plant_data() (tot_F, tot_NF; no y or
-#    obs_days). DOY_sd/DOY_mean use all plant species, as fit_plant_model().
-#  - Observation model: binomial on logit scale. tot_F ~ Binomial(
-#    tot_F + tot_NF, inv_logit(eta)); the number of plants counted per
-#    plot-date is kept as observed. No log(trap days) offset. If the full
-#    fit has a 'phi' draw, a beta-binomial is used instead.
-#  - 'phi' is not required in the draws.
-#  CHECK against the plant .stan file before the full run: the names
-#  alpha, sigma_year, mu_bar, beta_mu, sigma_mu, width_bar, sigma_width,
-#  u_plot, u_plot_mu, and that eta, alpha_year and width are built the
-#  same way as in arth_phen2.stan (see simulate_counts()).
-#
-# CAUTION: the null uses parameters calibrated with the observed data. This
-# is a PARAMETRIC MODEL-CHECK / sensitivity analysis, not a fully independent
-# test of causal biological nonstationarity. The model's stationary annual
-# peak deviations are regenerated each replicate, while slope is constant.
-#
-# COMPUTATIONAL DESIGN (cost = replicates x noise models x windows fits):
-#  1. Simulated records are fitted for EVERY window length from 5 to
-#     SIM_MAX_TSL (+ the full record), with start years spaced
-#     SIM_WINDOW_STEP apart. Neighbouring start years overlap heavily, so
-#     thinning them loses little, while keeping every length lets the
-#     agreement threshold land on any TSL. Observed data are always fitted
-#     for ALL windows of every length in LENGTHS.
-#  2. Simulated fits use a cheaper sampler (SIM_* settings) and start from
-#     the generating posterior draw. FIT_METHOD_SIM can be switched to
-#     "laplace" or "pathfinder" (10-100x faster) after validating them with
-#     VALIDATE_APPROX against MCMC on observed windows.
-#  3. Replicates (and observed windows) run in parallel R workers via
-#     future multisession (works on Windows); chains run sequentially
-#     inside each worker.
-#  4. Each fit writes CmdStan CSVs to a temporary folder deleted right after
-#     beta_mu is extracted.
-#  5. Every replicate is checkpointed to OUT_DIR/sim_checkpoints; rerunning
-#     the script skips finished replicates.
-#  6. Default N_SIM = 100 and iid noise first; add "ar1" if borderline.
-#
-# RUN-TIME GUIDE (29 observed years, 6 cores -> 5 workers):
-#  - Observed: 324 windows (TSL 5-28) + full record, full MCMC, run once and
-#    cached in observed_fit_cache/.
-#  - Simulated: 78 fits per replicate (TSL 5-15, start years 3 apart).
-#    100 iid replicates = 7,800 fits: roughly 13 h with MCMC at ~30 s/fit,
-#    or about 2 h with Laplace if approx_vs_mcmc_<taxon>.csv shows its
-#    slopes and signs match MCMC.
-#  - Do a first run with N_SIM <- 3L to time a fit and run the Laplace check
-#    (FIT_METHOD_SIM <- "laplace"), then choose the method for the full run.
-#    Keep MCMC for the observed fits either way.
-# ============================================================================
 
 suppressPackageStartupMessages({
   library(cmdstanr)
@@ -78,7 +8,6 @@ suppressPackageStartupMessages({
   library(future.apply)
 })
 
-# -------- User settings ------------------------------------------------------
 DATA_CSV  <- "~/ZackPhen/data/plant_datA.csv"
 STAN_FILE <- "~/ZackPhen/RScripts/plant_phen6b.stan"
 FIT_DIR   <- "~/ZackPhen/models"                       # long-term fits phenology_Dryas.rds (fit_plant_model)
